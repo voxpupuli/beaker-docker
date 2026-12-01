@@ -64,6 +64,12 @@ module Beaker
         def host.ssh_service_restart
           self[:docker_container].exec(%w[kill -1 1])
         end
+      elsif /opensuse|sles/.match?(host['platform'])
+        # beaker restarts sshd with rcsshd, which needs systemd and is gone on SUSE 16
+        restart = suse_sshd_restart
+        host.define_singleton_method(:ssh_service_restart) do
+          self[:docker_container].exec(['/bin/sh', '-c', restart])
+        end
       end
 
       host['dockerfile'] || host['use_image_entry_point']
@@ -394,6 +400,7 @@ module Beaker
         container.exec(pam_loginuid_fix)
       when /opensuse/, /sles/
         container.exec(%w[zypper -n in openssh])
+        container.exec(['/bin/sh', '-c', suse_sshd_config_fix])
         container.exec(%w[ssh-keygen -t rsa -f /etc/ssh/ssh_host_rsa_key])
         container.exec(%w[ssh-keygen -t dsa -f /etc/ssh/ssh_host_dsa_key])
         container.exec(['sed', '-ri', 's/^#?UsePAM .*/UsePAM no/', '/etc/ssh/sshd_config'])
@@ -463,6 +470,18 @@ module Beaker
 
     private
 
+    # SUSE 16 only ships the vendor sshd_config under /usr/etc/ssh
+    # but the sshd configuration edits /etc/ssh/sshd_config
+    def suse_sshd_config_fix
+      'if [ ! -e /etc/ssh/sshd_config ]; then cp /usr/etc/ssh/sshd_config /etc/ssh/sshd_config; fi'
+    end
+
+    # SUSE only ships a systemd unit for sshd, so without systemd there is no
+    # service to restart. Signal the running sshd, or start it if there is none.
+    def suse_sshd_restart
+      'kill -HUP "$(cat /run/sshd.pid 2>/dev/null)" 2>/dev/null || /usr/sbin/sshd'
+    end
+
     # container.exec runs an argv directly, without a shell. The sed script
     # therefore has to be a single argument without literal quotes, and the
     # /etc/pam.d/* glob has to be expanded by a shell that we start ourselves.
@@ -517,6 +536,7 @@ module Beaker
 
       # add platform-specific actions
       service_name = 'sshd'
+      ssh_start = nil
       additional_packages = host_packages(host)
       case host['platform']
       when /ubuntu/, /debian/
@@ -546,10 +566,12 @@ module Beaker
           && sed 's@session\s*required\s*pam_loginuid.so@session optional pam_loginuid.so@g' -i /etc/pam.d/*
         DF
       when /opensuse/, /sles/
+        ssh_start = '/usr/sbin/sshd'
         dockerfile += <<~DF
           RUN zypper -n in openssh #{additional_packages.join(' ')} \
+          && #{suse_sshd_config_fix} \
           && ssh-keygen -A \
-          && sed 's@session\s*required\s*pam_loginuid.so@session optional pam_loginuid.so@g' -i /etc/pam.d/*
+          && for f in /etc/pam.d/*; do if [ -f "$f" ]; then sed 's@session\s*required\s*pam_loginuid.so@session optional pam_loginuid.so@g' -i "$f"; fi; done
         DF
       when /archlinux/
         dockerfile += <<~DF
@@ -601,7 +623,8 @@ module Beaker
 
       # How to start a sshd on port 22.  May be an init for more supervision
       # Ensure that the ssh server can be restarted (done from set_env) and container keeps running
-      cmd = host['docker_cmd'] || ['sh', '-c', "service #{service_name} start; tail -f /dev/null"]
+      ssh_start ||= "service #{service_name} start"
+      cmd = host['docker_cmd'] || ['sh', '-c', "#{ssh_start}; tail -f /dev/null"]
       dockerfile += <<~DF
         EXPOSE 22
         CMD #{cmd}
@@ -633,6 +656,8 @@ module Beaker
         container.exec(%w[/usr/sbin/sshd])
       when /ubuntu/, /debian/
         container.exec(%w[service ssh restart])
+      when /opensuse/, /sles/
+        container.exec(['/bin/sh', '-c', suse_sshd_restart])
       else
         container.exec(%w[service sshd restart])
       end

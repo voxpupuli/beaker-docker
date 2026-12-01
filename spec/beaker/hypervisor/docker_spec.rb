@@ -230,6 +230,16 @@ module Beaker
               expect(commands).to include(['sed', '-ri', 's/^#?UsePAM .*/UsePAM no/', '/etc/ssh/sshd_config'])
             end
           end
+
+          it 'copies the vendor sshd_config before editing it on sles' do
+            commands = recorded_commands(test_container)
+            host['platform'] = 'sles-16-x86_64'
+            docker.install_ssh_components(test_container, host)
+
+            fix = ['/bin/sh', '-c', 'if [ ! -e /etc/ssh/sshd_config ]; then cp /usr/etc/ssh/sshd_config /etc/ssh/sshd_config; fi']
+            sed = ['sed', '-ri', 's/^#?UsePAM .*/UsePAM no/', '/etc/ssh/sshd_config']
+            expect(commands.index(fix)).to be < commands.index(sed)
+          end
         end
 
         it 'accepts alpine as valid platform' do
@@ -1045,6 +1055,38 @@ module Beaker
           expect(dockerfile).to include('zypper -n in openssh')
         end
 
+        it 'copies the vendor sshd_config before editing it on sles' do
+          FakeFS.deactivate!
+          dockerfile = docker.send(:dockerfile_for, make_host('none', {
+                                                                'platform' => Beaker::Platform.new('sles-16-x86_64'),
+                                                                'image' => 'foobar',
+                                                              }))
+
+          fix = 'if [ ! -e /etc/ssh/sshd_config ]; then cp /usr/etc/ssh/sshd_config /etc/ssh/sshd_config; fi'
+          expect(dockerfile.index(fix)).to be < dockerfile.index('sed -ri')
+        end
+
+        it 'tolerates an empty /etc/pam.d on sles' do
+          FakeFS.deactivate!
+          dockerfile = docker.send(:dockerfile_for, make_host('none', {
+                                                                'platform' => Beaker::Platform.new('sles-16-x86_64'),
+                                                                'image' => 'foobar',
+                                                              }))
+
+          expect(dockerfile).to include('for f in /etc/pam.d/*; do if [ -f "$f" ]; then sed')
+          expect(dockerfile).not_to include('-i /etc/pam.d/*')
+        end
+
+        it 'starts sshd directly by default on sles' do
+          FakeFS.deactivate!
+          dockerfile = docker.send(:dockerfile_for, make_host('none', {
+                                                                'platform' => Beaker::Platform.new('sles-16-x86_64'),
+                                                                'image' => 'foobar',
+                                                              }))
+
+          expect(dockerfile).to include('CMD ["sh", "-c", "/usr/sbin/sshd; tail -f /dev/null"]')
+        end
+
         (22..39).to_a.each do |fedora_release|
           it "uses dnf on fedora #{fedora_release}" do
             FakeFS.deactivate!
@@ -1067,6 +1109,32 @@ module Beaker
           expect(dockerfile).to include('pacman --sync --refresh --noconfirm archlinux-keyring')
           expect(dockerfile).to include('pacman --sync --refresh --noconfirm --sysupgrade')
           expect(dockerfile).to include('pacman --sync --noconfirm curl net-tools openssh')
+        end
+      end
+
+      describe '#install_and_run_ssh' do
+        let(:test_container) { object_double(container) }
+        let(:host) { hosts[0] }
+
+        before do
+          host[:docker_container] = test_container
+        end
+
+        it 'restarts sshd without systemd on sles' do
+          host['platform'] = Beaker::Platform.new('sles-16-x86_64')
+          docker.install_and_run_ssh(host)
+
+          expect(test_container).to receive(:exec).with(['/bin/sh', '-c', 'kill -HUP "$(cat /run/sshd.pid 2>/dev/null)" 2>/dev/null || /usr/sbin/sshd'])
+          host.ssh_service_restart
+        end
+
+        it 'prefers signalling init when docker_cmd runs sshd on sles' do
+          host['platform'] = Beaker::Platform.new('sles-16-x86_64')
+          host[:docker_cmd] = ['/usr/sbin/sshd', '-D']
+          docker.install_and_run_ssh(host)
+
+          expect(test_container).to receive(:exec).with(%w[kill -1 1])
+          host.ssh_service_restart
         end
       end
 
@@ -1099,6 +1167,13 @@ module Beaker
           host['platform'] = Beaker::Platform.new('ubuntu-20.04-x86_64')
           expect(test_container).to receive(:exec).with(array_including('sed'))
           expect(test_container).to receive(:exec).with(%w[service ssh restart])
+          docker.send(:fix_ssh, test_container, host)
+        end
+
+        it 'restarts sshd without systemd on sles' do
+          host['platform'] = Beaker::Platform.new('sles-16-x86_64')
+          expect(test_container).to receive(:exec).with(array_including('sed'))
+          expect(test_container).to receive(:exec).with(['/bin/sh', '-c', 'kill -HUP "$(cat /run/sshd.pid 2>/dev/null)" 2>/dev/null || /usr/sbin/sshd'])
           docker.send(:fix_ssh, test_container, host)
         end
 
