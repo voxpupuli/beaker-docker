@@ -230,6 +230,16 @@ module Beaker
               expect(commands).to include(['sed', '-ri', 's/^#?UsePAM .*/UsePAM no/', '/etc/ssh/sshd_config'])
             end
           end
+
+          it 'copies the vendor sshd_config before editing it on sles' do
+            commands = recorded_commands(test_container)
+            host['platform'] = 'sles-16-x86_64'
+            docker.install_ssh_components(test_container, host)
+
+            fix = ['/bin/sh', '-c', 'if [ ! -e /etc/ssh/sshd_config ]; then cp /usr/etc/ssh/sshd_config /etc/ssh/sshd_config; fi']
+            sed = ['sed', '-ri', 's/^#?UsePAM .*/UsePAM no/', '/etc/ssh/sshd_config']
+            expect(commands.index(fix)).to be < commands.index(sed)
+          end
         end
 
         it 'accepts alpine as valid platform' do
@@ -1043,6 +1053,28 @@ module Beaker
                                                               }))
 
           expect(dockerfile).to include('zypper -n in openssh')
+        end
+
+        it 'copies the vendor sshd_config before editing it on sles' do
+          FakeFS.deactivate!
+          dockerfile = docker.send(:dockerfile_for, make_host('none', {
+                                                                'platform' => Beaker::Platform.new('sles-16-x86_64'),
+                                                                'image' => 'foobar',
+                                                              }))
+
+          fix = 'if [ ! -e /etc/ssh/sshd_config ]; then cp /usr/etc/ssh/sshd_config /etc/ssh/sshd_config; fi'
+          expect(dockerfile.index(fix)).to be < dockerfile.index('sed -ri')
+        end
+
+        it 'tolerates an empty /etc/pam.d on sles' do
+          FakeFS.deactivate!
+          dockerfile = docker.send(:dockerfile_for, make_host('none', {
+                                                                'platform' => Beaker::Platform.new('sles-16-x86_64'),
+                                                                'image' => 'foobar',
+                                                              }))
+
+          expect(dockerfile).to include('for f in /etc/pam.d/*; do if [ -f "$f" ]; then sed')
+          expect(dockerfile).not_to include('-i /etc/pam.d/*')
         end
 
         (22..39).to_a.each do |fedora_release|

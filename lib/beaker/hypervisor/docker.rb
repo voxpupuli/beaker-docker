@@ -394,6 +394,7 @@ module Beaker
         container.exec(pam_loginuid_fix)
       when /opensuse/, /sles/
         container.exec(%w[zypper -n in openssh])
+        container.exec(['/bin/sh', '-c', suse_sshd_config_fix])
         container.exec(%w[ssh-keygen -t rsa -f /etc/ssh/ssh_host_rsa_key])
         container.exec(%w[ssh-keygen -t dsa -f /etc/ssh/ssh_host_dsa_key])
         container.exec(['sed', '-ri', 's/^#?UsePAM .*/UsePAM no/', '/etc/ssh/sshd_config'])
@@ -462,6 +463,12 @@ module Beaker
     end
 
     private
+
+    # SUSE 16 only ships the vendor sshd_config under /usr/etc/ssh
+    # but the sshd configuration edits /etc/ssh/sshd_config
+    def suse_sshd_config_fix
+      'if [ ! -e /etc/ssh/sshd_config ]; then cp /usr/etc/ssh/sshd_config /etc/ssh/sshd_config; fi'
+    end
 
     # container.exec runs an argv directly, without a shell. The sed script
     # therefore has to be a single argument without literal quotes, and the
@@ -548,8 +555,9 @@ module Beaker
       when /opensuse/, /sles/
         dockerfile += <<~DF
           RUN zypper -n in openssh #{additional_packages.join(' ')} \
+          && #{suse_sshd_config_fix} \
           && ssh-keygen -A \
-          && sed 's@session\s*required\s*pam_loginuid.so@session optional pam_loginuid.so@g' -i /etc/pam.d/*
+          && for f in /etc/pam.d/*; do if [ -f "$f" ]; then sed 's@session\s*required\s*pam_loginuid.so@session optional pam_loginuid.so@g' -i "$f"; fi; done
         DF
       when /archlinux/
         dockerfile += <<~DF
