@@ -1154,40 +1154,41 @@ module Beaker
           allow(test_container).to receive(:id).and_return('abcdef')
         end
 
-        it 'calls exec once when called without host' do
-          expect(test_container).to receive(:exec).once.with(
-            include(/PermitRootLogin/) &&
-            include(/PasswordAuthentication/) &&
-            include(/UseDNS/) &&
-            include(/MaxAuthTries/),
-          )
+        it 'runs the Dockerfile sshd configuration step when called without a host' do
+          FakeFS.deactivate!
+          dockerfile = docker.send(:dockerfile_for, make_host('none', {
+                                                                'platform' => 'centos-7-x86_64',
+                                                                'image' => 'foobar',
+                                                              }))
+          step = dockerfile.lines.find { |line| line.start_with?('RUN set -- /etc/ssh/sshd_config;') }
+          expect(test_container).to receive(:exec).once.with(['/bin/sh', '-c', step.delete_prefix('RUN ').chomp])
           docker.send(:fix_ssh, test_container)
         end
 
         it 'execs sshd on alpine' do
           host['platform'] = Beaker::Platform.new('alpine-3.8-x86_64')
-          expect(test_container).to receive(:exec).with(array_including('sed'))
+          expect(test_container).to receive(:exec).with(['/bin/sh', '-c', docker.send(:sshd_config_command)])
           expect(test_container).to receive(:exec).with(%w[/usr/sbin/sshd])
           docker.send(:fix_ssh, test_container, host)
         end
 
         it 'restarts ssh service on ubuntu' do
           host['platform'] = Beaker::Platform.new('ubuntu-20.04-x86_64')
-          expect(test_container).to receive(:exec).with(array_including('sed'))
+          expect(test_container).to receive(:exec).with(['/bin/sh', '-c', docker.send(:sshd_config_command)])
           expect(test_container).to receive(:exec).with(%w[service ssh restart])
           docker.send(:fix_ssh, test_container, host)
         end
 
         it 'restarts sshd without systemd on sles' do
           host['platform'] = Beaker::Platform.new('sles-16-x86_64')
-          expect(test_container).to receive(:exec).with(array_including('sed'))
+          expect(test_container).to receive(:exec).with(['/bin/sh', '-c', docker.send(:sshd_config_command)])
           expect(test_container).to receive(:exec).with(['/bin/sh', '-c', 'kill -HUP "$(cat /run/sshd.pid 2>/dev/null)" 2>/dev/null || /usr/sbin/sshd'])
           docker.send(:fix_ssh, test_container, host)
         end
 
         it 'restarts sshd service otherwise' do
           host['platform'] = Beaker::Platform.new('centos-6-x86_64')
-          expect(test_container).to receive(:exec).with(array_including('sed'))
+          expect(test_container).to receive(:exec).with(['/bin/sh', '-c', docker.send(:sshd_config_command)])
           expect(test_container).to receive(:exec).with(%w[service sshd restart])
           docker.send(:fix_ssh, test_container, host)
         end
