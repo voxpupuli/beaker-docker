@@ -494,6 +494,24 @@ module Beaker
       ['/bin/sh', '-c', "sed 's@session[[:space:]]*required[[:space:]]*pam_loginuid.so@session optional pam_loginuid.so@g' -i /etc/pam.d/*"]
     end
 
+    # Allow root password login, avoid reverse DNS delays, and accommodate
+    # clients with many SSH keys. UsePAM no works around a container issue
+    # seen with CentOS 9 and Fedora on Ubuntu 24.04 hosts.
+    # The main config is required. The -f check skips absent drop-ins in POSIX sh.
+    def sshd_config_command
+      <<~SH.chomp
+        set -- /etc/ssh/sshd_config; \
+        for f in /etc/ssh/sshd_config.d/*; do if [ -f "$f" ]; then set -- "$@" "$f"; fi; done; \
+        sed -ri \
+        -e 's/^#?PermitRootLogin .*/PermitRootLogin yes/' \
+        -e 's/^#?PasswordAuthentication .*/PasswordAuthentication yes/' \
+        -e 's/^#?UseDNS .*/UseDNS no/' \
+        -e 's/^#?UsePAM .*/UsePAM no/' \
+        -e 's/^#?MaxAuthTries.*/MaxAuthTries 1000/' \
+        "$@"
+      SH
+    end
+
     # Look up the network a container is attached to. Podman's Docker-compatible
     # API reports HostConfig.NetworkMode as 'bridge' but keys
     # NetworkSettings.Networks by the actual network name, so fall back to the
@@ -596,28 +614,7 @@ module Beaker
         && echo root:#{root_password} | chpasswd
       DF
 
-      # Configure sshd service to allowroot login using password
-      # Also, disable reverse DNS lookups to prevent every. single. ssh
-      # operation taking 30 seconds while the lookup times out.
-      # Also unbreak users with a bunch of SSH keys loaded in their keyring.
-      # Also unbreak CentOS9 & Fedora containers on Ubuntu 24.04 host (UsePAM no)
-      #
-      # RUN uses /bin/sh, which is not bash everywhere (it is dash on
-      # Debian/Ubuntu), so this sticks to POSIX sh: no compgen, no find.
-      # sshd_config is required, so sed failing on it fails the build.
-      # The files in sshd_config.d are optional: an unmatched glob is left as
-      # the literal pattern by every POSIX shell, hence the -f test.
-      dockerfile += <<~DF
-        RUN set -- /etc/ssh/sshd_config; \
-        for f in /etc/ssh/sshd_config.d/*; do if [ -f "$f" ]; then set -- "$@" "$f"; fi; done; \
-        sed -ri \
-        -e 's/^#?PermitRootLogin .*/PermitRootLogin yes/' \
-        -e 's/^#?PasswordAuthentication .*/PasswordAuthentication yes/' \
-        -e 's/^#?UseDNS .*/UseDNS no/' \
-        -e 's/^#?UsePAM .*/UsePAM no/' \
-        -e 's/^#?MaxAuthTries.*/MaxAuthTries 1000/' \
-        "$@"
-      DF
+      dockerfile += "RUN #{sshd_config_command}\n"
 
       # Any extra commands specified for the host
       dockerfile += (host['docker_image_commands'] || []).map { |cmd| "RUN #{cmd}\n" }.join
@@ -645,13 +642,7 @@ module Beaker
     # restart command we should try.
     def fix_ssh(container, host = nil)
       @logger.debug("Fixing ssh on container #{container.id}")
-      container.exec(['sed', '-ri',
-                      '-e', 's/^#?PermitRootLogin .*/PermitRootLogin yes/',
-                      '-e', 's/^#?PasswordAuthentication .*/PasswordAuthentication yes/',
-                      '-e', 's/^#?UseDNS .*/UseDNS no/',
-                      # Unbreak users with a bunch of SSH keys loaded in their keyring.
-                      '-e', 's/^#?MaxAuthTries.*/MaxAuthTries 1000/',
-                      '/etc/ssh/sshd_config',])
+      container.exec(['/bin/sh', '-c', sshd_config_command])
 
       return unless host
 
